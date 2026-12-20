@@ -15,7 +15,7 @@ datasets>=2.16.0
 
 # Vision
 pillow>=10.1.0
-opencv-python>=4.8.0
+opencv-python>=5.1.0.95
 pydicom>=3.0.2
 nibabel>=5.2.0
 
