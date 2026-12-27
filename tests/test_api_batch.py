@@ -140,7 +140,9 @@ def test_pipeline_exception_is_reported_per_item(monkeypatch):
     body = response.json()
     assert body["succeeded"] == 1
     assert body["failed"] == 1
-    assert "simulated inference failure" in body["results"][0]["detail"]
+    # Internal exception text must not leak to clients.
+    assert body["results"][0]["detail"] == "Internal inference error"
+    assert "simulated inference failure" not in body["results"][0]["detail"]
 
 
 def test_batch_rejects_oversized_batch(client_and_pipeline):

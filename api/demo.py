@@ -14,8 +14,10 @@ Usage:
     python api/demo.py --mode api                    (API mode)
 """
 
+import logging
 import os
 import sys
+import uuid
 from pathlib import Path
 
 import gradio as gr
@@ -24,27 +26,32 @@ import torch
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+logger = logging.getLogger(__name__)
+
 # ── CLI argument: inference mode ────────────────────────────────────────────
-_INFERENCE_MODE = "local"  # default; overridden by --mode flag
+# None means "use inference.mode from config"; --mode overrides it.
+_INFERENCE_MODE = None
 for i, arg in enumerate(sys.argv):
     if arg == "--mode" and i + 1 < len(sys.argv):
         _INFERENCE_MODE = sys.argv[i + 1]
     elif arg.startswith("--mode="):
         _INFERENCE_MODE = arg.split("=", 1)[1]
 
-_mode = _INFERENCE_MODE  # "local" or "api"
+_mode = _INFERENCE_MODE  # "local" or "api"; resolved in load_pipeline
 
 # Global pipeline
 _pipeline = None
+_temp_dir_default = Path("data/temp")
 
 
 def load_pipeline():
     """Load or reload the inference pipeline.
 
-    The mode is determined by the --mode CLI argument passed at startup.
-    In API mode, only the vision encoder + API client are loaded (no Mistral-7B).
+    The mode is taken from the --mode CLI argument when given, otherwise from
+    ``inference.mode`` in the YAML config. In API mode, only the vision
+    encoder + API client are loaded (no Mistral-7B).
     """
-    global _pipeline
+    global _pipeline, _mode
 
     if _pipeline is not None:
         return _pipeline
@@ -55,11 +62,29 @@ def load_pipeline():
     from src.utils.config import MedVQAConfig
     from src.utils.reproducibility import set_seed
 
-    config = MedVQAConfig.from_yaml("configs/default_config.yaml")
+    config_path = Path("configs/default_config.yaml")
+    config = (
+        MedVQAConfig.from_yaml(str(config_path))
+        if config_path.exists()
+        else MedVQAConfig()
+    )
     set_seed(config.training.seed)
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    use_api = _mode == "api"
+    mode = _INFERENCE_MODE or config.inference.mode
+    if mode not in {"local", "api"}:
+        raise ValueError(f"Unsupported inference mode: {mode!r}")
+    _mode = mode
+
+    requested_device = getattr(config.inference, "device", "cuda") or "cpu"
+    if requested_device.startswith("cuda") and not torch.cuda.is_available():
+        device = "cpu"
+    elif requested_device == "mps" and not (
+        getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()
+    ):
+        device = "cpu"
+    else:
+        device = requested_device
+    use_api = mode == "api"
 
     # Preprocessors (needed in both modes)
     image_preprocessor = MedicalImagePreprocessor(image_size=config.data.image_size)
@@ -93,6 +118,9 @@ def load_pipeline():
             gradcam=None,
             device=device,
             api_llm_client=api_client,
+            use_mc_dropout=config.inference.use_mc_dropout,
+            mc_dropout_samples=config.inference.mc_dropout_samples,
+            max_new_tokens=config.inference.max_new_tokens,
         )
 
         print(f"[OK] API demo ready (provider={config.api.provider}, model={config.api.model})")
@@ -101,6 +129,7 @@ def load_pipeline():
     # ── Local mode: full MedVQAModel (vision encoder + Mistral-7B) ──
     print(f"[INIT] MedVQA demo in LOCAL mode on {device}...")
 
+    from src.inference.checkpoint import load_model_checkpoint
     from src.models.fusion import CrossAttentionFusion
     from src.models.language_model import MistralQLoRA
     from src.models.medvqa_model import MedVQAModel
@@ -137,15 +166,25 @@ def load_pipeline():
         fusion=fusion,
         freeze_vision=True,
         num_beams=config.model.num_beams,
+        do_sample=config.model.do_sample,
+        temperature=config.model.temperature,
+        top_p=config.model.top_p,
+        repetition_penalty=config.model.repetition_penalty,
+        max_new_tokens=config.inference.max_new_tokens,
     )
 
-    # Load checkpoint
+    # Load checkpoint (safe weights_only path; supports checkpoint dirs)
     checkpoint_path = config.inference.checkpoint_path
-    if os.path.exists(checkpoint_path):
+    if checkpoint_path and os.path.exists(checkpoint_path):
         print(f"[LOAD] Loading checkpoint from {checkpoint_path}")
-        state_dict = torch.load(checkpoint_path, map_location=device)
-        medvqa_model.load_state_dict(state_dict, strict=False)
+        try:
+            load_model_checkpoint(medvqa_model, checkpoint_path, device="cpu", strict=False)
+        except Exception as exc:
+            logger.exception("Failed to load checkpoint %s", checkpoint_path)
+            raise RuntimeError("Failed to load model checkpoint") from exc
         print("[OK] Checkpoint loaded")
+    elif checkpoint_path:
+        logger.warning("Checkpoint not found at %s; using base weights", checkpoint_path)
 
     medvqa_model.to(device)
     medvqa_model.eval()
@@ -160,7 +199,15 @@ def load_pipeline():
         device=device,
         cache_vision=config.inference.cache_vision_outputs,
         uncertainty_threshold=config.inference.uncertainty_threshold,
-        temperature_scaler_path=config.inference.temperature_scaler_path,
+        temperature_scaler_path=(
+            config.inference.temperature_scaler_path
+            if config.inference.temperature_scaling
+            else None
+        ),
+        use_mc_dropout=config.inference.use_mc_dropout,
+        mc_dropout_samples=config.inference.mc_dropout_samples,
+        max_new_tokens=config.inference.max_new_tokens,
+        temperature_scaling=config.inference.temperature_scaling,
     )
 
     print("[OK] MedVQA demo ready!")
@@ -183,31 +230,39 @@ def predict(image, question):
     if not question.strip():
         return "", 0.0, None, "[WARN] Please enter a question"
 
+    temp_path = None
     try:
-        # Save uploaded image temporarily
-        temp_dir = Path("data/temp")
+        # Save uploaded image temporarily under a unique name
+        temp_dir = _temp_dir_default
         temp_dir.mkdir(parents=True, exist_ok=True)
-        temp_path = temp_dir / "gradio_upload.png"
+        temp_path = temp_dir / f"gradio_upload_{uuid.uuid4().hex}.png"
         image.save(str(temp_path))
 
         # Run inference
         pipeline = load_pipeline()
         result = pipeline.predict(
-            image_path=str(temp_path), question=question, generate_heatmap=True, use_mc_dropout=True
+            image_path=str(temp_path), question=question, generate_heatmap=True
         )
 
-        # Format confidence
-        confidence_pct = f"{result.confidence * 100:.1f}%"
+        # Format confidence (API mode may not provide a calibrated score)
+        confidence_value = result.confidence
+        if confidence_value is None:
+            confidence_pct = "N/A"
+            slider_value = 0.0
+        else:
+            confidence_pct = f"{confidence_value * 100:.1f}%"
+            slider_value = float(confidence_value)
         uncertainty_warning = ""
         if result.uncertainty_flag:
             uncertainty_warning = " [LOW CONFIDENCE]"
 
-        # Load heatmap
+        # Load heatmap and detach from the file handle before cleanup
         heatmap_image = None
         if result.heatmap_path and Path(result.heatmap_path).exists():
             from PIL import Image as PILImage
 
-            heatmap_image = PILImage.open(result.heatmap_path)
+            with PILImage.open(result.heatmap_path) as handle:
+                heatmap_image = handle.copy()
 
         answer_text = f"{result.answer}{uncertainty_warning}"
 
@@ -216,14 +271,17 @@ def predict(image, question):
         if result.predictive_entropy is not None:
             status += f" | Entropy: {result.predictive_entropy:.3f}"
 
-        # Cleanup
-        if temp_path.exists():
-            temp_path.unlink()
+        return answer_text, slider_value, heatmap_image, status
 
-        return answer_text, result.confidence, heatmap_image, status
-
-    except Exception as e:
-        return "", 0.0, None, f"[ERROR] {e!s}"
+    except Exception:
+        logger.exception("Gradio prediction failed")
+        return "", 0.0, None, "[ERROR] Inference failed. Check server logs for details."
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Failed to remove temporary upload %s", temp_path)
 
 
 # Example VQA-RAD samples

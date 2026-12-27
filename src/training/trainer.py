@@ -46,9 +46,13 @@ class MedVQATrainer(Trainer):
         data_collator=None,
         callbacks=None,
         compute_metrics=None,
+        processing_class=None,
     ):
         self.loss_fn = loss_fn
-        self.tokenizer = tokenizer
+        # Accept both the modern ``processing_class`` name and the legacy
+        # ``tokenizer`` argument; decode helpers keep using self.tokenizer.
+        tokenizer_obj = processing_class if processing_class is not None else tokenizer
+        self.tokenizer = tokenizer_obj
         self._eval_step_counter = 0
 
         super().__init__(
@@ -59,10 +63,15 @@ class MedVQATrainer(Trainer):
             data_collator=data_collator,
             callbacks=callbacks,
             compute_metrics=compute_metrics,
+            processing_class=tokenizer_obj,
         )
 
     def compute_loss(
-        self, model: torch.nn.Module, inputs: dict[str, torch.Tensor], return_outputs: bool = False
+        self,
+        model: torch.nn.Module,
+        inputs: dict[str, torch.Tensor],
+        return_outputs: bool = False,
+        num_items_in_batch: torch.Tensor | None = None,
     ) -> Union[torch.Tensor, tuple[torch.Tensor, dict]]:
         """Override compute_loss to use our combined MedVQA loss.
 
@@ -70,6 +79,8 @@ class MedVQATrainer(Trainer):
             model: The MedVQA model.
             inputs: Batch dict from DataLoader.
             return_outputs: Whether to also return model outputs.
+            num_items_in_batch: Accepted for HF Trainer compatibility; the
+                combined loss already averages over batch items.
 
         Returns:
             Loss tensor, or (loss, outputs) tuple if return_outputs.
@@ -104,9 +115,15 @@ class MedVQATrainer(Trainer):
 
         loss = loss_dict["loss"]
 
-        # Log loss components
-        if self.state.global_step % self.args.logging_steps == 0:
-            self._log_loss_components(loss_dict)
+        # Log loss components (guard logging_steps=0 / non-training calls)
+        logging_steps = getattr(self.args, "logging_steps", 0) or 0
+        if logging_steps > 0 and self.state is not None:
+            try:
+                should_log = self.state.global_step % logging_steps == 0
+            except AttributeError:
+                should_log = False
+            if should_log:
+                self._log_loss_components(loss_dict)
 
         return (loss, outputs) if return_outputs else loss
 
@@ -148,15 +165,20 @@ class MedVQATrainer(Trainer):
         labels = inputs.get("labels")
 
         with torch.no_grad():
-            # Compute loss
-            loss = self.compute_loss(model, inputs) if not prediction_loss_only else None
+            # Always compute the evaluation loss; ``prediction_loss_only``
+            # controls whether predictions are also returned.
+            loss = self.compute_loss(model, inputs)
 
             if prediction_loss_only:
                 return (loss, None, None)
 
             # Generate answers
+            max_new_tokens = getattr(model, "max_new_tokens", 64) or 64
             generated_ids = model.generate(
-                images=images, input_ids=input_ids, attention_mask=attention_mask, max_new_tokens=64
+                images=images,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                max_new_tokens=max_new_tokens,
             )
 
             return (loss, generated_ids, labels)
@@ -179,7 +201,7 @@ class MedVQATrainer(Trainer):
 
         # Log sample predictions every 3 evaluations
         if self._eval_step_counter % 3 == 0 and self.tokenizer:
-            self._log_sample_predictions(eval_dataset)
+            self._log_sample_predictions(eval_dataset or self.eval_dataset)
 
         return result
 

@@ -8,7 +8,13 @@ Supports two modes:
     No GPU needed.
 """
 
+import hashlib
+import logging
+import math
+import re
 import time
+import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,7 +36,7 @@ class PredictionResult:
     """
 
     answer: str
-    confidence: float
+    confidence: float | None
     uncertainty_flag: bool
     heatmap_path: str | None = None
     latency_ms: float = 0.0
@@ -76,7 +82,24 @@ class MedVQAPipeline:
         uncertainty_threshold: float = 0.3,
         temperature_scaler_path: str | None = None,
         api_llm_client: object | None = None,
+        use_mc_dropout: bool = True,
+        mc_dropout_samples: int = 20,
+        max_new_tokens: int = 64,
+        temperature_scaling: bool = True,
     ):
+        if (
+            not isinstance(mc_dropout_samples, int)
+            or isinstance(mc_dropout_samples, bool)
+            or mc_dropout_samples < 1
+        ):
+            raise ValueError("mc_dropout_samples must be a positive integer.")
+        if (
+            not isinstance(max_new_tokens, int)
+            or isinstance(max_new_tokens, bool)
+            or max_new_tokens < 1
+        ):
+            raise ValueError("max_new_tokens must be a positive integer.")
+
         self.model = model
         self.text_preprocessor = text_preprocessor
         self.image_preprocessor = image_preprocessor
@@ -85,32 +108,57 @@ class MedVQAPipeline:
         self.cache_vision = cache_vision
         self.uncertainty_threshold = uncertainty_threshold
         self.api_llm_client = api_llm_client
+        self.use_mc_dropout = bool(use_mc_dropout)
+        self.mc_dropout_samples = mc_dropout_samples
+        self.max_new_tokens = max_new_tokens
+        self.temperature_scaling = bool(temperature_scaling)
         self._is_api_mode = api_llm_client is not None
 
-        # Vision cache: {image_path: visual_features}
-        self._vision_cache: dict[str, torch.Tensor] = {}
+        # Bounded vision cache keyed by path + content hash so repeated calls
+        # on the same file reuse features while changed files never go stale.
+        self._vision_cache: OrderedDict[tuple, dict[str, torch.Tensor]] = OrderedDict()
+        self._vision_cache_max_size = 128
 
         self.temperature_scaler = None
-        if temperature_scaler_path and not self._is_api_mode:
+        if temperature_scaler_path and self.temperature_scaling and not self._is_api_mode:
             scaler_path = Path(temperature_scaler_path)
             if scaler_path.exists():
                 from .uncertainty import TemperatureScaler
 
-                state = torch.load(scaler_path, map_location="cpu")
-                scaler = TemperatureScaler()
-                if isinstance(state, dict) and "temperature" in state:
-                    value = float(state["temperature"])
-                elif isinstance(state, int | float):
-                    value = float(state)
-                elif torch.is_tensor(state):
-                    value = float(state.item())
-                else:
-                    value = None
+                try:
+                    # weights_only prevents unpickling arbitrary objects.
+                    state = torch.load(scaler_path, map_location="cpu", weights_only=True)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "Could not safely load temperature scaler from %s: %s",
+                        scaler_path,
+                        exc,
+                    )
+                    state = None
 
-                if value is not None:
-                    scaler.temperature = torch.nn.Parameter(torch.tensor(value))
-                    scaler._fitted = True
-                self.temperature_scaler = scaler
+                if state is not None:
+                    if isinstance(state, dict) and "temperature" in state:
+                        raw = state["temperature"]
+                    else:
+                        raw = state
+                    try:
+                        value = (
+                            float(raw.item())
+                            if torch.is_tensor(raw)
+                            else float(raw)
+                        ) if not isinstance(raw, dict) else None
+                    except (TypeError, ValueError):
+                        value = None
+
+                    if value is not None and math.isfinite(value) and value > 0.0:
+                        scaler = TemperatureScaler()
+                        scaler.temperature = torch.nn.Parameter(torch.tensor(value))
+                        scaler._fitted = True
+                        self.temperature_scaler = scaler
+                    else:
+                        logging.getLogger(__name__).warning(
+                            "Ignoring invalid temperature scaler value from %s", scaler_path
+                        )
 
         if model is not None:
             self.model.eval()
@@ -118,23 +166,52 @@ class MedVQAPipeline:
     def _get_vision_outputs(
         self, image_tensor: torch.Tensor, image_path: str
     ) -> dict[str, torch.Tensor]:
-        """Get or compute cached vision encoder outputs for an image."""
-        if not self.cache_vision:
-            return self.model.vision_encoder(image_tensor)
+        """Get or compute cached vision encoder outputs for an image.
 
-        cache_key = str(image_path)
-        if cache_key in self._vision_cache:
-            return self._vision_cache[cache_key]
+        The cache key includes a content fingerprint so overwriting a file at
+        the same path cannot reuse stale visual features. Tensors are detached
+        and the cache is bounded to avoid retaining computation graphs or
+        growing without limit.
+        """
+        cache_key = None
+        if self.cache_vision:
+            fingerprint = hashlib.blake2b(
+                image_tensor.detach().to("cpu", dtype=torch.float32).numpy().tobytes(),
+                digest_size=16,
+            ).hexdigest()
+            cache_key = (str(image_path), tuple(image_tensor.shape), fingerprint)
+            if cache_key in self._vision_cache:
+                self._vision_cache.move_to_end(cache_key)
+                return self._vision_cache[cache_key]
 
-        outputs = self.model.vision_encoder(image_tensor)
-        cached = {
-            "patch_embeddings": outputs["patch_embeddings"],
-            "cls_embedding": outputs["cls_embedding"],
-        }
-        self._vision_cache[cache_key] = cached
-        return cached
+        with torch.no_grad():
+            outputs = self.model.vision_encoder(image_tensor)
+            detached = {
+                "patch_embeddings": outputs["patch_embeddings"].detach(),
+                "cls_embedding": outputs["cls_embedding"].detach(),
+            }
+
+        if cache_key is None:
+            return detached
+
+        self._vision_cache[cache_key] = detached
+        while len(self._vision_cache) > self._vision_cache_max_size:
+            self._vision_cache.popitem(last=False)
+        return detached
 
     # ── Local model inference ────────────────────────────────────────────────
+
+    def _temperature(self) -> float:
+        """Return a valid fitted temperature (default 1.0)."""
+        scaler = self.temperature_scaler
+        if scaler is not None and getattr(scaler, "_fitted", False):
+            try:
+                value = float(scaler.temperature.detach().item())
+            except (AttributeError, TypeError, ValueError, RuntimeError):
+                return 1.0
+            if math.isfinite(value) and value > 0.0:
+                return value
+        return 1.0
 
     def _predict_local(
         self,
@@ -144,9 +221,12 @@ class MedVQAPipeline:
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         use_mc_dropout: bool,
+        max_new_tokens: int | None = None,
     ) -> PredictionResult:
         """Run inference using the local MedVQAModel (vision encoder + Mistral-7B)."""
         start_time = time.time()
+        if max_new_tokens is None:
+            max_new_tokens = self.max_new_tokens
 
         vision_outputs = self._get_vision_outputs(image_tensor, image_path)
 
@@ -155,47 +235,73 @@ class MedVQAPipeline:
                 images=image_tensor,
                 input_ids=input_ids,
                 attention_mask=attention_mask,
+                max_new_tokens=max_new_tokens,
                 vision_outputs=vision_outputs,
             )
 
+        if generated_ids.dim() == 1:
+            generated_ids = generated_ids.unsqueeze(0)
         answer = self.text_preprocessor.decode_answer(generated_ids[0])
+        answer_ids = generated_ids if generated_ids.shape[1] > 0 else None
 
-        # Confidence estimation
-        confidence = 0.5
-        predictive_entropy = None
-        uncertainty_flag = False
-
+        # Confidence estimation over every generated answer position rather
+        # than only the first token.
+        predictive_entropy: float | None
         if use_mc_dropout:
             from .uncertainty import MonteCarloDropout
 
-            mc_dropout = MonteCarloDropout(self.model, num_samples=20)
+            mc_dropout = MonteCarloDropout(
+                self.model, num_samples=self.mc_dropout_samples
+            )
             mc_samples = mc_dropout.sample(
-                image_tensor, input_ids, attention_mask, vision_outputs=vision_outputs
+                image_tensor,
+                input_ids,
+                attention_mask,
+                vision_outputs=vision_outputs,
+                answer_ids=answer_ids,
             )
             uncertainty = mc_dropout.compute_uncertainty(
                 mc_samples["predictions"],
                 mc_samples["logits"],
                 temperature_scaler=self.temperature_scaler,
             )
-            confidence = uncertainty["confidence"]
-            predictive_entropy = uncertainty["predictive_entropy"]
-            uncertainty_flag = confidence < self.uncertainty_threshold
+            confidence = float(uncertainty["confidence"])
+            predictive_entropy = float(uncertainty["predictive_entropy"])
         else:
             with torch.no_grad():
-                outputs = self.model(
-                    images=image_tensor,
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    vision_outputs=vision_outputs,
-                )
-                last_logits = outputs["logits"][:, -1, :]
-                if self.temperature_scaler is not None and self.temperature_scaler._fitted:
-                    last_logits = last_logits / float(self.temperature_scaler.temperature.item())
-                probs = torch.softmax(last_logits, dim=-1)
-                confidence = float(probs.max(dim=-1)[0].item())
-                predictive_entropy = float((-probs * torch.log(probs + 1e-10)).sum(dim=-1).item())
-                uncertainty_flag = confidence < self.uncertainty_threshold
+                if answer_ids is not None:
+                    prompt_len = input_ids.shape[1]
+                    full_input_ids = torch.cat([input_ids, answer_ids], dim=1)
+                    full_mask = torch.cat(
+                        [attention_mask, torch.ones_like(answer_ids)], dim=1
+                    )
+                    outputs = self.model(
+                        images=image_tensor,
+                        input_ids=full_input_ids,
+                        attention_mask=full_mask,
+                        vision_outputs=vision_outputs,
+                    )
+                    selected_logits = outputs["logits"][
+                        :, prompt_len - 1 : prompt_len - 1 + answer_ids.shape[1], :
+                    ]
+                else:
+                    outputs = self.model(
+                        images=image_tensor,
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        vision_outputs=vision_outputs,
+                    )
+                    selected_logits = outputs["logits"][:, -1:, :]
 
+                scaled_logits = selected_logits / self._temperature()
+                probs = torch.softmax(scaled_logits, dim=-1)
+                confidence = float(probs.max(dim=-1).values.mean().item())
+                predictive_entropy = float(
+                    (-(probs * torch.log(probs + 1e-10)).sum(dim=-1)).mean().item()
+                )
+
+        confidence = min(max(confidence, 0.0), 1.0)
+        uncertainty_flag = confidence < self.uncertainty_threshold
         latency_ms = (time.time() - start_time) * 1000
 
         return PredictionResult(
@@ -219,7 +325,9 @@ class MedVQAPipeline:
 
         return PredictionResult(
             answer=answer,
-            confidence=0.9,  # Nominal — not calibrated (request logprobs for production)
+            # Cloud LLM responses do not expose calibrated token probabilities,
+            # so no fabricated confidence score is reported.
+            confidence=None,
             uncertainty_flag=False,
             latency_ms=latency_ms,
             predictive_entropy=None,
@@ -233,9 +341,10 @@ class MedVQAPipeline:
         image_path: str,
         question: str,
         generate_heatmap: bool = True,
-        use_mc_dropout: bool = True,
+        use_mc_dropout: bool | None = None,
         save_heatmap: bool = True,
         output_dir: str = "experiments/predictions",
+        max_new_tokens: int | None = None,
     ) -> PredictionResult:
         """Run full inference on an image-question pair.
 
@@ -246,14 +355,26 @@ class MedVQAPipeline:
             image_path: Path to the medical image file.
             question: Clinical question string.
             generate_heatmap: Whether to generate Grad-CAM heatmap.
-            use_mc_dropout: Whether to use MC Dropout for confidence (local mode only).
+            use_mc_dropout: Whether to use MC Dropout for confidence (local mode
+                only). Defaults to the pipeline's configured ``use_mc_dropout``.
             save_heatmap: Whether to save the heatmap to disk.
             output_dir: Directory to save heatmap overlays.
+            max_new_tokens: Override maximum generated tokens.
 
         Returns:
             PredictionResult with answer, confidence, and heatmap.
         """
         start_time = time.time()
+        if use_mc_dropout is None:
+            use_mc_dropout = self.use_mc_dropout
+        if max_new_tokens is None:
+            max_new_tokens = self.max_new_tokens
+        if (
+            not isinstance(max_new_tokens, int)
+            or isinstance(max_new_tokens, bool)
+            or max_new_tokens < 1
+        ):
+            raise ValueError("max_new_tokens must be a positive integer.")
 
         # ── API mode: skip local model, send image+question to cloud LLM ──
         if self._is_api_mode:
@@ -286,7 +407,13 @@ class MedVQAPipeline:
 
         # Run local inference
         result = self._predict_local(
-            image_path, image_tensor, question, input_ids, attention_mask, use_mc_dropout
+            image_path,
+            image_tensor,
+            question,
+            input_ids,
+            attention_mask,
+            use_mc_dropout,
+            max_new_tokens=max_new_tokens,
         )
 
         # Generate Grad-CAM heatmap
@@ -296,7 +423,11 @@ class MedVQAPipeline:
                 heatmap_np = self.gradcam.compute_heatmap(image_tensor, input_ids, attention_mask)
                 if save_heatmap:
                     Path(output_dir).mkdir(parents=True, exist_ok=True)
-                    output_name = f"heatmap_{Path(image_path).stem}.png"
+                    safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(image_path).stem)[:64]
+                    safe_stem = safe_stem or "image"
+                    # Unique filename avoids collisions for concurrent requests
+                    # or repeated predictions on the same source image.
+                    output_name = f"heatmap_{safe_stem}_{uuid.uuid4().hex[:12]}.png"
                     heatmap_path = str(Path(output_dir) / output_name)
                     overlay = self.gradcam.overlay_on_image(image, heatmap_np)
                     overlay.save(heatmap_path)

@@ -124,7 +124,7 @@ api:
 # ---------------------------------------------------------------------------
 inference:
   mode: "local"                            # "local" or "api"
-  checkpoint_path: "experiments/medvqa_run/best_model"
+  checkpoint_path: "experiments/medvqa_run/final_model"
   device: "cuda"
   use_mc_dropout: true
   mc_dropout_samples: 20

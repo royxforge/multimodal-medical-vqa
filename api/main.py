@@ -12,10 +12,13 @@ Usage:
     python api/main.py --mode api                                 (API mode)
 """
 
+import asyncio
 import json
+import logging
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -37,13 +40,31 @@ from api.schemas import (
     SuggestQuestionsResponse,
 )
 
+logger = logging.getLogger(__name__)
+
 # ── CLI argument: inference mode ────────────────────────────────────────────
-_INFERENCE_MODE = "local"  # default; overridden by --mode flag
+# None means "use inference.mode from config"; --mode overrides it.
+_INFERENCE_MODE = None
 for i, arg in enumerate(sys.argv):
     if arg == "--mode" and i + 1 < len(sys.argv):
         _INFERENCE_MODE = sys.argv[i + 1]
     elif arg.startswith("--mode="):
         _INFERENCE_MODE = arg.split("=", 1)[1]
+
+
+def _configured_mode() -> str:
+    """Return the configured inference mode (CLI, then YAML, then default)."""
+    if _INFERENCE_MODE:
+        return _INFERENCE_MODE
+    try:
+        from src.utils.config import MedVQAConfig
+
+        config_path = Path("configs/default_config.yaml")
+        if config_path.exists():
+            return MedVQAConfig.from_yaml(str(config_path)).inference.mode
+    except Exception:  # pragma: no cover - config parsing fallback
+        logger.warning("Could not read inference.mode from config; defaulting to local")
+    return "local"
 
 app = FastAPI(
     title="MedVQA API",
@@ -71,16 +92,45 @@ app.add_middleware(
 
 # Global pipeline (lazy initialized)
 _pipeline = None
-_mode = _INFERENCE_MODE  # "local" or "api"
+_pipeline_init_lock = threading.Lock()
+_mode = _INFERENCE_MODE  # "local" or "api"; resolved in get_pipeline
 
 # Server-side image reads are confined to this directory (see predict_get).
 _DATA_ROOT = (Path(__file__).resolve().parents[1] / "data")
+
+# Generated heatmaps are served only from this directory.
+_HEATMAP_ROOT = (Path("experiments/predictions")).resolve()
 
 # Uploaded image size cap (bytes) — guards against memory/disk exhaustion.
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
 # Max images accepted per /predict-batch request.
 MAX_BATCH_SIZE = 16
+
+# Max concurrent batch items when inference does not mutate shared model hooks.
+MAX_API_BATCH_CONCURRENCY = 4
+
+
+def _load_config():
+    """Load the project config, falling back to dataclass defaults."""
+    from src.utils.config import MedVQAConfig
+
+    config_path = Path("configs/default_config.yaml")
+    if config_path.exists():
+        return MedVQAConfig.from_yaml(str(config_path))
+    return MedVQAConfig()
+
+
+def _resolve_device(config) -> str:
+    """Resolve configured inference device to one available at runtime."""
+    requested = getattr(config.inference, "device", "cuda") or "cpu"
+    if requested.startswith("cuda") and not torch.cuda.is_available():
+        return "cpu"
+    if requested == "mps" and not getattr(torch.backends, "mps", None):
+        return "cpu"
+    if requested == "mps" and not torch.backends.mps.is_available():
+        return "cpu"
+    return requested
 
 
 def _normalize_extension(filename: str) -> str:
@@ -94,130 +144,168 @@ def _normalize_extension(filename: str) -> str:
 def get_pipeline():
     """Lazy initialize the inference pipeline.
 
-    Returns the singleton MedVQAPipeline instance.
-    The mode ("local" or "api") is detected at startup from the --mode flag.
+    Returns the singleton MedVQAPipeline instance. The mode is taken from the
+    ``--mode`` CLI flag when given, otherwise from ``inference.mode`` in the
+    YAML config. Initialization is guarded by a lock because endpoints invoke
+    this from worker threads.
     """
-    global _pipeline
+    global _pipeline, _mode
 
     if _pipeline is not None:
         return _pipeline
 
-    from src.data.preprocessor import MedicalImagePreprocessor, TextPreprocessor
-    from src.evaluation.gradcam import GradCAM
-    from src.inference.pipeline import MedVQAPipeline
-    from src.utils.config import MedVQAConfig
-    from src.utils.reproducibility import set_seed
+    with _pipeline_init_lock:
+        if _pipeline is not None:
+            return _pipeline
 
-    config = MedVQAConfig.from_yaml("configs/default_config.yaml")
-    set_seed(config.training.seed)
+        from src.data.preprocessor import MedicalImagePreprocessor, TextPreprocessor
+        from src.evaluation.gradcam import GradCAM
+        from src.inference.pipeline import MedVQAPipeline
+        from src.utils.reproducibility import set_seed
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    use_api = _mode == "api"
+        config = _load_config()
+        set_seed(config.training.seed)
 
-    # Preprocessors (needed in both modes)
-    image_preprocessor = MedicalImagePreprocessor(image_size=config.data.image_size)
-    text_preprocessor = TextPreprocessor(
-        model_name=config.data.tokenizer_name,
-        max_question_length=config.data.max_question_length,
-        max_answer_length=config.data.max_answer_length,
-    )
+        mode = _INFERENCE_MODE or config.inference.mode
+        if mode not in {"local", "api"}:
+            raise ValueError(f"Unsupported inference mode: {mode!r}")
+        _mode = mode
 
-    if use_api:
-        # ── API mode: lightweight, no local Mistral-7B ──
-        print(f"[INIT] MedVQA pipeline in API mode on {device}...")
+        device = _resolve_device(config)
+        use_api = mode == "api"
 
-        from src.inference.api_llm import APILLMClient, APILLMConfig
-
-        api_config = APILLMConfig(
-            provider=config.api.provider,
-            model=config.api.model,
-            temperature=config.api.temperature,
-            max_tokens=config.api.max_tokens,
-            ollama_base_url=config.api.ollama_base_url,
+        # Preprocessors (needed in both modes)
+        image_preprocessor = MedicalImagePreprocessor(image_size=config.data.image_size)
+        text_preprocessor = TextPreprocessor(
+            model_name=config.data.tokenizer_name,
+            max_question_length=config.data.max_question_length,
+            max_answer_length=config.data.max_answer_length,
         )
-        api_client = APILLMClient(api_config)
 
-        # Grad-CAM requires the full MedVQAModel (not available in API mode)
-        # The pipeline gracefully skips heatmap generation when no gradcam is provided
+        if use_api:
+            # ── API mode: lightweight, no local Mistral-7B ──
+            print(f"[INIT] MedVQA pipeline in API mode on {device}...")
+
+            from src.inference.api_llm import APILLMClient, APILLMConfig
+
+            api_config = APILLMConfig(
+                provider=config.api.provider,
+                model=config.api.model,
+                temperature=config.api.temperature,
+                max_tokens=config.api.max_tokens,
+                ollama_base_url=config.api.ollama_base_url,
+            )
+            api_client = APILLMClient(api_config)
+
+            # Grad-CAM requires the full MedVQAModel (not available in API mode)
+            # The pipeline gracefully skips heatmap generation when no gradcam is provided
+
+            _pipeline = MedVQAPipeline(
+                image_preprocessor=image_preprocessor,
+                text_preprocessor=text_preprocessor,
+                gradcam=None,
+                device=device,
+                api_llm_client=api_client,
+                use_mc_dropout=config.inference.use_mc_dropout,
+                mc_dropout_samples=config.inference.mc_dropout_samples,
+                max_new_tokens=config.inference.max_new_tokens,
+            )
+
+            print(
+                f"[OK] API pipeline ready (provider={config.api.provider}, "
+                f"model={config.api.model})"
+            )
+            return _pipeline
+
+        # ── Local mode: full MedVQAModel (vision encoder + Mistral-7B) ──
+        print(f"[INIT] MedVQA pipeline in LOCAL mode on {device}...")
+
+        from src.inference.checkpoint import load_model_checkpoint
+        from src.models.fusion import CrossAttentionFusion
+        from src.models.language_model import MistralQLoRA
+        from src.models.medvqa_model import MedVQAModel
+        from src.models.vision_encoder import BioViLTEncoder
+
+        vision_encoder = BioViLTEncoder(
+            model_name=config.model.vision_encoder_name,
+            fallback_model_name=config.model.vision_encoder_fallback,
+            hidden_size=config.model.vision_hidden_size,
+            projection_dim=config.model.projection_dim,
+            freeze_encoder=True,
+        )
+
+        language_model = MistralQLoRA(
+            model_name=config.model.lm_model_name,
+            load_in_4bit=config.model.load_in_4bit,
+            lora_r=config.model.lora_r,
+            lora_alpha=config.model.lora_alpha,
+            lora_dropout=config.model.lora_dropout,
+            lora_target_modules=list(config.model.lora_target_modules),
+            gradient_checkpointing=False,
+        )
+
+        fusion = CrossAttentionFusion(
+            d_model=config.model.projection_dim,
+            n_heads=config.model.fusion_num_heads,
+            dropout=0.0,
+            use_residual=config.model.fusion_use_residual,
+        )
+
+        medvqa_model = MedVQAModel(
+            vision_encoder=vision_encoder,
+            language_model=language_model,
+            fusion=fusion,
+            freeze_vision=True,
+            num_beams=config.model.num_beams,
+            do_sample=config.model.do_sample,
+            temperature=config.model.temperature,
+            top_p=config.model.top_p,
+            repetition_penalty=config.model.repetition_penalty,
+            max_new_tokens=config.inference.max_new_tokens,
+        )
+
+        # Load checkpoint if available (safe weights_only path, supports
+        # directories produced by Trainer.save_model / save_pretrained).
+        checkpoint_path = config.inference.checkpoint_path
+        if checkpoint_path and os.path.exists(checkpoint_path):
+            print(f"[LOAD] Loading checkpoint from {checkpoint_path}")
+            try:
+                load_model_checkpoint(
+                    medvqa_model, checkpoint_path, device="cpu", strict=False
+                )
+            except Exception as exc:
+                logger.exception("Failed to load checkpoint %s", checkpoint_path)
+                raise RuntimeError("Failed to load model checkpoint") from exc
+            print("[OK] Checkpoint loaded")
+        elif checkpoint_path:
+            logger.warning("Checkpoint not found at %s; using base weights", checkpoint_path)
+
+        medvqa_model.to(device)
+        medvqa_model.eval()
+
+        gradcam = GradCAM(model=medvqa_model, image_size=config.data.image_size)
 
         _pipeline = MedVQAPipeline(
-            image_preprocessor=image_preprocessor,
+            model=medvqa_model,
             text_preprocessor=text_preprocessor,
-            gradcam=None,
+            image_preprocessor=image_preprocessor,
+            gradcam=gradcam,
             device=device,
-            api_llm_client=api_client,
+            cache_vision=config.inference.cache_vision_outputs,
+            uncertainty_threshold=config.inference.uncertainty_threshold,
+            temperature_scaler_path=(
+                config.inference.temperature_scaler_path
+                if config.inference.temperature_scaling
+                else None
+            ),
+            use_mc_dropout=config.inference.use_mc_dropout,
+            mc_dropout_samples=config.inference.mc_dropout_samples,
+            max_new_tokens=config.inference.max_new_tokens,
+            temperature_scaling=config.inference.temperature_scaling,
         )
 
-        print(f"[OK] API pipeline ready (provider={config.api.provider}, model={config.api.model})")
+        print("[OK] Pipeline ready!")
         return _pipeline
-
-    # ── Local mode: full MedVQAModel (vision encoder + Mistral-7B) ──
-    print(f"[INIT] MedVQA pipeline in LOCAL mode on {device}...")
-
-    from src.models.fusion import CrossAttentionFusion
-    from src.models.language_model import MistralQLoRA
-    from src.models.medvqa_model import MedVQAModel
-    from src.models.vision_encoder import BioViLTEncoder
-
-    vision_encoder = BioViLTEncoder(
-        model_name=config.model.vision_encoder_name,
-        fallback_model_name=config.model.vision_encoder_fallback,
-        hidden_size=config.model.vision_hidden_size,
-        projection_dim=config.model.projection_dim,
-        freeze_encoder=True,
-    )
-
-    language_model = MistralQLoRA(
-        model_name=config.model.lm_model_name,
-        load_in_4bit=config.model.load_in_4bit,
-        lora_r=config.model.lora_r,
-        lora_alpha=config.model.lora_alpha,
-        lora_dropout=config.model.lora_dropout,
-        lora_target_modules=list(config.model.lora_target_modules),
-        gradient_checkpointing=False,
-    )
-
-    fusion = CrossAttentionFusion(
-        d_model=config.model.projection_dim,
-        n_heads=config.model.fusion_num_heads,
-        dropout=0.0,
-        use_residual=config.model.fusion_use_residual,
-    )
-
-    medvqa_model = MedVQAModel(
-        vision_encoder=vision_encoder,
-        language_model=language_model,
-        fusion=fusion,
-        freeze_vision=True,
-        num_beams=config.model.num_beams,
-    )
-
-    # Load checkpoint if available
-    checkpoint_path = config.inference.checkpoint_path
-    if os.path.exists(checkpoint_path):
-        print(f"[LOAD] Loading checkpoint from {checkpoint_path}")
-        state_dict = torch.load(checkpoint_path, map_location=device)
-        medvqa_model.load_state_dict(state_dict, strict=False)
-        print("[OK] Checkpoint loaded")
-
-    medvqa_model.to(device)
-    medvqa_model.eval()
-
-    gradcam = GradCAM(model=medvqa_model, image_size=config.data.image_size)
-
-    _pipeline = MedVQAPipeline(
-        model=medvqa_model,
-        text_preprocessor=text_preprocessor,
-        image_preprocessor=image_preprocessor,
-        gradcam=gradcam,
-        device=device,
-        cache_vision=config.inference.cache_vision_outputs,
-        uncertainty_threshold=config.inference.uncertainty_threshold,
-        temperature_scaler_path=config.inference.temperature_scaler_path,
-    )
-
-    print("[OK] Pipeline ready!")
-    return _pipeline
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -227,7 +315,8 @@ async def health_check():
     if torch.cuda.is_available():
         vram_gb = torch.cuda.memory_allocated() / 1e9
 
-    mode_str = "API" if _mode == "api" else "LOCAL"
+    mode = _mode or _configured_mode()
+    mode_str = "API" if mode == "api" else "LOCAL"
     model_name = f"MedVQA ({mode_str} mode)"
 
     return HealthResponse(
@@ -305,7 +394,7 @@ async def _predict_single_image(
     temp_path = temp_dir / f"upload_{uuid.uuid4().hex}{ext}"
 
     try:
-        content = await file.read()
+        content = await file.read(MAX_UPLOAD_BYTES + 1)
         if len(content) > MAX_UPLOAD_BYTES:
             raise HTTPException(
                 status_code=413,
@@ -314,7 +403,7 @@ async def _predict_single_image(
         with open(temp_path, "wb") as f:
             f.write(content)
 
-        pipeline = get_pipeline()
+        pipeline = await asyncio.to_thread(get_pipeline)
 
         # Build enhanced prompt
         context_parts = []
@@ -360,11 +449,13 @@ async def _predict_single_image(
         context_parts.append(f"New question: {question}")
         enhanced_question = "\n".join(context_parts)
 
-        result = pipeline.predict(
+        # Run blocking inference off the event loop so concurrent requests and
+        # health checks stay responsive.
+        result = await asyncio.to_thread(
+            pipeline.predict,
             image_path=str(temp_path),
             question=enhanced_question,
             generate_heatmap=True,
-            use_mc_dropout=True,
         )
 
         # Generate follow-up suggestions if in API mode
@@ -378,8 +469,10 @@ async def _predict_single_image(
                     f"Suggest 3-4 follow-up questions a radiologist might ask next. "
                     f"Return ONLY a JSON array of strings."
                 )
-                fu_raw = pipeline.api_llm_client.predict(
-                    image_path=str(temp_path), question=fu_prompt
+                fu_raw = await asyncio.to_thread(
+                    pipeline.api_llm_client.predict,
+                    image_path=str(temp_path),
+                    question=fu_prompt,
                 )
                 fu_match = re.search(r"\[.*?\]", fu_raw, re.DOTALL)
                 if fu_match:
@@ -406,12 +499,18 @@ async def _predict_single_image(
             follow_up_questions=follow_ups,
         )
 
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        # Log details server-side; never leak exception text to clients.
+        logger.exception("Prediction failed for uploaded image")
+        raise HTTPException(status_code=500, detail="Internal inference error")
     finally:
         # Clean up temp file
-        if temp_path.exists():
-            temp_path.unlink()
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Failed to remove temporary upload %s", temp_path)
 
     return response
 
@@ -477,30 +576,44 @@ async def predict_batch(
     if not question.strip() and not any(q.strip() for q in per_item_questions):
         raise HTTPException(status_code=400, detail="Question is required")
 
-    results: list[BatchItemResult] = []
-    for index, item in enumerate(files):
+    # API-mode inference can safely run concurrently (bounded); local mode
+    # shares a single model and Grad-CAM hooks, so it stays serialized.
+    pipeline = await asyncio.to_thread(get_pipeline)
+    if getattr(pipeline, "_is_api_mode", False):
+        max_concurrency = min(MAX_API_BATCH_CONCURRENCY, len(files))
+    else:
+        max_concurrency = 1
+    semaphore = asyncio.Semaphore(max(1, max_concurrency))
+
+    async def _process_item(index: int, item: UploadFile) -> BatchItemResult:
         filename = item.filename or f"image_{index}"
         item_question = question
         if index < len(per_item_questions) and per_item_questions[index].strip():
             item_question = per_item_questions[index]
 
-        try:
-            result = await _predict_single_image(
-                item, item_question, conversation, patient_context, roi
-            )
-            results.append(BatchItemResult(filename=filename, status="ok", result=result))
-        except HTTPException as exc:
-            results.append(
-                BatchItemResult(filename=filename, status="error", detail=str(exc.detail))
-            )
-        except Exception as exc:
-            results.append(
-                BatchItemResult(
+        async with semaphore:
+            try:
+                result = await _predict_single_image(
+                    item, item_question, conversation, patient_context, roi
+                )
+                return BatchItemResult(filename=filename, status="ok", result=result)
+            except HTTPException as exc:
+                return BatchItemResult(
+                    filename=filename, status="error", detail=str(exc.detail)
+                )
+            except Exception:
+                logger.exception("Batch item failed for %s", filename)
+                return BatchItemResult(
                     filename=filename,
                     status="error",
-                    detail=f"{type(exc).__name__}: {exc}",
+                    detail="Internal inference error",
                 )
-            )
+
+    results = list(
+        await asyncio.gather(
+            *(_process_item(index, item) for index, item in enumerate(files))
+        )
+    )
 
     succeeded = sum(1 for r in results if r.status == "ok")
     return BatchPredictResponse(
@@ -530,10 +643,18 @@ async def suggest_questions(file: UploadFile = File(...)):
 
     temp_dir = Path("data/temp")
     temp_dir.mkdir(parents=True, exist_ok=True)
-    temp_path = temp_dir / f"suggest_{int(time.time())}{ext}"
+    # Unique temp name avoids same-second collisions between concurrent uploads.
+    temp_path = temp_dir / f"suggest_{uuid.uuid4().hex}{ext}"
+
+    default_questions = [
+        "What abnormalities are visible in this image?",
+        "Is the anatomy normal?",
+        "Are there any signs of pathology?",
+        "Describe the key findings.",
+    ]
 
     try:
-        content = await file.read()
+        content = await file.read(MAX_UPLOAD_BYTES + 1)
         if len(content) > MAX_UPLOAD_BYTES:
             raise HTTPException(
                 status_code=413,
@@ -542,7 +663,7 @@ async def suggest_questions(file: UploadFile = File(...)):
         with open(temp_path, "wb") as f:
             f.write(content)
 
-        pipeline = get_pipeline()
+        pipeline = await asyncio.to_thread(get_pipeline)
 
         if pipeline._is_api_mode and pipeline.api_llm_client is not None:
             # Use the LLM to generate image-specific questions
@@ -552,14 +673,25 @@ async def suggest_questions(file: UploadFile = File(...)):
                 "might ask about it. Return ONLY a JSON array of strings, each "
                 "string being one clinical question. Do not include any other text."
             )
-            raw = pipeline.api_llm_client.predict(image_path=str(temp_path), question=prompt)
+            raw = await asyncio.to_thread(
+                pipeline.api_llm_client.predict,
+                image_path=str(temp_path),
+                question=prompt,
+            )
+            questions = []
             # Parse the JSON array from the response
             match = re.search(r"\[.*?\]", raw, re.DOTALL)
             if match:
                 try:
-                    questions = json.loads(match.group(0))
+                    parsed_questions = json.loads(match.group(0))
                 except json.JSONDecodeError:
-                    questions = []
+                    parsed_questions = []
+                if isinstance(parsed_questions, list):
+                    questions = [
+                        str(qq).strip()
+                        for qq in parsed_questions
+                        if isinstance(qq, str) and len(qq.strip()) > 5
+                    ][:6]
             else:
                 # Fallback: split by newlines
                 lines = [
@@ -570,26 +702,21 @@ async def suggest_questions(file: UploadFile = File(...)):
                 questions = [ln for ln in lines if len(ln) > 10][:6]
 
             if not questions:
-                questions = [
-                    "What abnormalities are visible in this image?",
-                    "Is the anatomy normal?",
-                    "Are there any signs of pathology?",
-                    "Describe the key findings.",
-                ]
+                questions = list(default_questions)
         else:
             # Local mode fallback
-            questions = [
-                "What abnormalities are visible in this image?",
-                "Is the anatomy normal?",
-                "Are there any signs of pathology?",
-                "Describe the key findings.",
-            ]
+            questions = list(default_questions)
 
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Suggest-questions failed for uploaded image")
+        raise HTTPException(status_code=500, detail="Internal inference error")
     finally:
-        if temp_path.exists():
-            temp_path.unlink()
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Failed to remove temporary upload %s", temp_path)
 
     return SuggestQuestionsResponse(questions=questions)
 
@@ -609,10 +736,19 @@ async def predict_get(image_path: str = "", question: str = ""):
         )
     resolved_image_path = str(candidate)
 
-    pipeline = get_pipeline()
-    result = pipeline.predict(
-        image_path=resolved_image_path, question=question, generate_heatmap=True, use_mc_dropout=True
-    )
+    try:
+        pipeline = await asyncio.to_thread(get_pipeline)
+        result = await asyncio.to_thread(
+            pipeline.predict,
+            image_path=resolved_image_path,
+            question=question,
+            generate_heatmap=True,
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Prediction failed for %s", resolved_image_path)
+        raise HTTPException(status_code=500, detail="Internal inference error")
 
     return PredictResponse(
         answer=result.answer,
@@ -634,34 +770,52 @@ async def get_metrics():
     ]
 
     for path in candidates:
-        if path.exists():
+        if not path.exists():
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                payload = json.load(f)
+            if not isinstance(payload, dict):
+                logger.warning("Ignoring metrics file %s: expected a JSON object", path)
+                continue
+
+            accuracy = payload.get("yesno_accuracy")
+            if accuracy is None:
+                accuracy = payload.get("accuracy")
+            raw_total = payload.get("total_samples", 0)
             try:
-                import json
+                total_samples = int(raw_total or 0)
+            except (TypeError, ValueError):
+                total_samples = 0
 
-                with open(path) as f:
-                    payload = json.load(f)
-
-                return MetricsResponse(
-                    accuracy=payload.get("yesno_accuracy") or payload.get("accuracy"),
-                    bleu_4=payload.get("bleu_4"),
-                    rouge_l_f1=payload.get("rouge_l_f1"),
-                    ece=payload.get("ece"),
-                    brier_score=payload.get("brier_score"),
-                    total_samples=int(payload.get("total_samples", 0)),
-                )
-            except Exception:
-                break
+            return MetricsResponse(
+                accuracy=accuracy,
+                bleu_4=payload.get("bleu_4"),
+                rouge_l_f1=payload.get("rouge_l_f1"),
+                ece=payload.get("ece"),
+                brier_score=payload.get("brier_score"),
+                total_samples=total_samples,
+            )
+        except Exception as exc:
+            logger.warning("Could not read metrics from %s: %s", path, exc)
+            continue
 
     return MetricsResponse(total_samples=0)
 
 
 @app.get("/heatmap/{image_name}")
 async def get_heatmap(image_name: str):
-    """Serve a generated heatmap image."""
-    heatmap_path = Path("experiments/predictions") / f"heatmap_{image_name}"
-    if heatmap_path.exists():
-        return FileResponse(str(heatmap_path), media_type="image/png")
-    return {"error": "Heatmap not found"}
+    """Serve a generated heatmap image from the predictions directory."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", image_name) or ".." in image_name:
+        raise HTTPException(status_code=400, detail="Invalid heatmap name")
+    filename = image_name if image_name.startswith("heatmap_") else f"heatmap_{image_name}"
+    if not filename.endswith(".png"):
+        filename = f"{filename}.png"
+    base = _HEATMAP_ROOT
+    target = (base / filename).resolve()
+    if not target.is_relative_to(base) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Heatmap not found")
+    return FileResponse(str(target), media_type="image/png")
 
 
 if __name__ == "__main__":

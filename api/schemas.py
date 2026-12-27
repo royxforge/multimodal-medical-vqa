@@ -35,7 +35,12 @@ class PredictResponse(BaseModel):
     """
 
     answer: str = Field(..., description="Generated answer to the clinical question")
-    confidence: float = Field(..., ge=0.0, le=1.0, description="Calibrated confidence score")
+    confidence: float | None = Field(
+        None,
+        ge=0.0,
+        le=1.0,
+        description="Calibrated confidence score (null when unavailable, e.g. API mode)",
+    )
     uncertainty_flag: bool = Field(
         ..., description="Whether the model is uncertain about its answer"
     )

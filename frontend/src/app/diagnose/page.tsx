@@ -7,7 +7,7 @@ import Link from "next/link";
 
 interface PredictResponse {
   answer: string;
-  confidence: number;
+  confidence: number | null;
   uncertainty_flag: boolean;
   heatmap_path: string | null;
   latency_ms: number;
@@ -50,6 +50,13 @@ interface Toast {
 
 const STORAGE_KEY = "medvqa-conversation";
 const MAX_MESSAGES = 100;
+
+// The API returns a server-side path; the browser loads it through the
+// /api rewrite from the /heatmap endpoint using only the basename.
+function heatmapUrl(path: string): string {
+  const basename = path.split(/[\\/]/).pop() ?? "";
+  return `/api/heatmap/${encodeURIComponent(basename)}`;
+}
 const FALLBACK_QUESTIONS = [
   "What abnormalities are visible?",
   "Is the anatomy normal?",
@@ -502,7 +509,7 @@ export default function DiagnosePage() {
 
       const assistantMsg: Message = {
         id: `assistant-${Date.now()}`, role: "assistant", content: data.answer,
-        confidence: data.confidence, latency_ms: data.latency_ms,
+        confidence: data.confidence ?? undefined, latency_ms: data.latency_ms,
         uncertainty_flag: data.uncertainty_flag, predictive_entropy: data.predictive_entropy,
         follow_ups: followUps.slice(0, 4), heatmap_path: data.heatmap_path,
         findings: findings.length > 0 ? findings : undefined,
@@ -841,7 +848,7 @@ export default function DiagnosePage() {
                           </svg>
                           <span className="text-[10px] font-medium text-slate-400 dark:text-white/30">Attention Heatmap</span>
                         </div>
-                        <div className="px-3 pb-3"><img src={msg.heatmap_path} alt="Grad-CAM" className="w-full rounded-lg max-h-48 object-contain bg-slate-100 dark:bg-black/30" /></div>
+                        <div className="px-3 pb-3"><img src={heatmapUrl(msg.heatmap_path)} alt="Grad-CAM" className="w-full rounded-lg max-h-48 object-contain bg-slate-100 dark:bg-black/30" /></div>
                       </div>
                     )}
                   </div>

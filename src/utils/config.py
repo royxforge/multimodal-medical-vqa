@@ -169,7 +169,7 @@ class InferenceConfig:
     """Configuration for inference."""
 
     mode: str = "local"  # "local" or "api"
-    checkpoint_path: str = "experiments/medvqa_run/best_model"
+    checkpoint_path: str = "experiments/medvqa_run/final_model"
     device: str = "cuda"
     use_mc_dropout: bool = True
     mc_dropout_samples: int = 20

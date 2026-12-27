@@ -107,7 +107,12 @@ pytest tests/test_inference.py -v
 pytest tests/test_training_pipeline.py -v
 ```
 
-All 49 tests should pass before submitting changes.
+Run the full suite before submitting; optional GPU/model-dependent checks may skip when their dependencies or hardware are unavailable.
+
+### Regression coverage
+
+The full suite includes `tests/test_audit_regressions.py`. GPU/model-dependent tests may skip when their optional dependencies or hardware are unavailable; keep CPU-safe inference and checkpoint tests covered.
+
 
 ## Pull Request Process
 

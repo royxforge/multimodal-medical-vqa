@@ -4,6 +4,8 @@ Evaluator class that orchestrates metric computation, calibration analysis,
 error analysis, and baseline comparisons.
 """
 
+import math
+import numbers
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -95,21 +97,48 @@ class Evaluator:
 
             all_references.extend(batch["answers"])
             all_questions.extend(batch["questions"])
-            all_is_yesno.extend(batch["is_yesno"].cpu().numpy())
+            batch_is_yesno = batch["is_yesno"]
+            if torch.is_tensor(batch_is_yesno):
+                all_is_yesno.extend(bool(v) for v in batch_is_yesno.detach().cpu().tolist())
+            else:
+                all_is_yesno.extend(bool(v) for v in batch_is_yesno)
 
-            # MC Dropout confidence estimation
+            # MC Dropout confidence estimation. Score every generated answer
+            # token and extend one confidence per sample so the calibration
+            # arrays align with predictions/references.
             if mc_dropout is not None:
-                mc_samples_batch = mc_dropout.sample(images, input_ids, attention_mask)
+                answer_ids = generated_ids
+                if torch.is_tensor(answer_ids):
+                    if answer_ids.ndim == 1:
+                        answer_ids = answer_ids.unsqueeze(0)
+                    if answer_ids.shape[1] == 0:
+                        answer_ids = None
+                mc_samples_batch = mc_dropout.sample(
+                    images, input_ids, attention_mask, answer_ids=answer_ids
+                )
                 uncertainty = mc_dropout.compute_uncertainty(
                     mc_samples_batch["predictions"], mc_samples_batch["logits"]
                 )
-                all_confidences.append(uncertainty["confidence"])
+                per_sample_confidences = np.asarray(
+                    uncertainty.get("confidences", [uncertainty["confidence"]]),
+                    dtype=np.float64,
+                ).ravel()
+                batch_size = images.shape[0]
+                if per_sample_confidences.size != batch_size:
+                    raise RuntimeError(
+                        "MC Dropout returned "
+                        f"{per_sample_confidences.size} confidences for a batch of {batch_size}"
+                    )
+                all_confidences.extend(float(c) for c in per_sample_confidences)
 
         # Compute metrics
+        confidence_array = (
+            np.asarray(all_confidences, dtype=np.float64) if all_confidences else None
+        )
         metrics = compute_all_metrics(
             predictions=all_predictions,
             references=all_references,
-            confidences=np.array(all_confidences) if all_confidences else None,
+            confidences=confidence_array,
             is_yesno=all_is_yesno if any(all_is_yesno) else None,
         )
 
@@ -138,7 +167,9 @@ class Evaluator:
         Returns:
             Path to saved plot.
         """
-        # Compute ECE with bin stats
+        confidences = np.asarray(confidences, dtype=np.float64)
+        correct = np.asarray(correct, dtype=np.float64)
+        # Compute ECE with bin stats (also validates shapes/ranges)
         ece_result = compute_ece(confidences, correct, n_bins=15)
         bin_stats = ece_result["bin_stats"]
 
@@ -175,9 +206,10 @@ class Evaluator:
         ax.set_xlim(0, 1)
         ax.set_ylim(0, 1)
 
-        # Add histogram of confidence distribution
+        # Add histogram of confidence distribution (skip when no samples)
         ax2 = ax.twinx()
-        ax2.hist(confidences, bins=15, alpha=0.2, color="gray", density=True)
+        if confidences.size > 0:
+            ax2.hist(confidences, bins=15, alpha=0.2, color="gray", density=True)
         ax2.set_ylabel("Density", color="gray")
         ax2.tick_params(axis="y", labelcolor="gray")
 
@@ -186,7 +218,7 @@ class Evaluator:
         plt.savefig(save_path, dpi=150)
         plt.close()
 
-        print(f"✅ Calibration plot saved to {save_path}")
+        print(f"Calibration plot saved to {save_path}")
         return save_path
 
     def compare_with_baselines(self, model_results: dict, baseline_results: dict[str, dict]) -> str:
@@ -218,21 +250,31 @@ class Evaluator:
         table.append(header)
         table.append("-" * len(header))
 
+        def _format_value(val) -> str:
+            if isinstance(val, numbers.Real) and not isinstance(val, bool):
+                numeric = float(val)
+                if math.isfinite(numeric):
+                    return f"{numeric:<15.4f}"
+                return f"{'N/A':<15}"
+            if val is None:
+                return f"{'N/A':<15}"
+            return f"{val:<15}"
+
         for metric in metrics_of_interest:
             row = f"{metric:<25}"
 
             # Current model
-            if metric in model_results.get("metrics", {}):
-                val = model_results["metrics"][metric]
-                row += f"{val:<15.4f}" if isinstance(val, float) else f"{val:<15}"
+            model_metrics = model_results.get("metrics", {})
+            if metric in model_metrics and model_metrics[metric] is not None:
+                row += _format_value(model_metrics[metric])
             else:
                 row += f"{'N/A':<15}"
 
             # Baselines
             for baseline_name, results in baseline_results.items():
-                if metric in results.get("metrics", {}):
-                    val = results["metrics"][metric]
-                    row += f"{val:<15.4f}" if isinstance(val, float) else f"{val:<15}"
+                baseline_metrics = results.get("metrics", {})
+                if metric in baseline_metrics and baseline_metrics[metric] is not None:
+                    row += _format_value(baseline_metrics[metric])
                 else:
                     row += f"{'N/A':<15}"
 
@@ -263,10 +305,29 @@ class Evaluator:
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
 
-        predictions = results["predictions"]
-        references = results["references"]
-        questions = results["questions"]
-        confidences = results.get("confidences", [0.5] * len(predictions))
+        predictions = list(results.get("predictions", []))
+        references = list(results.get("references", []))
+        questions = list(results.get("questions", []))
+        n_samples = len(predictions)
+        raw_confidences = results.get("confidences")
+        if not raw_confidences:
+            confidences = [0.5] * n_samples
+        else:
+            confidences = list(raw_confidences)
+            if len(confidences) < n_samples:
+                confidences.extend([0.5] * (n_samples - len(confidences)))
+
+        def _confidence_value(index: int) -> float:
+            if index >= len(confidences):
+                return 0.5
+            value = confidences[index]
+            if value is None:
+                return 0.5
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError):
+                return 0.5
+            return numeric if math.isfinite(numeric) else 0.5
 
         # Compute correctness
         correct = [
@@ -277,14 +338,14 @@ class Evaluator:
         # Find worst predictions (incorrect with highest confidence)
         incorrect_indices = [i for i, c in enumerate(correct) if c == 0]
         # Sort by confidence (highest first — these are the most confidently wrong)
-        incorrect_indices.sort(key=lambda i: confidences[i], reverse=True)
+        incorrect_indices.sort(key=_confidence_value, reverse=True)
         worst_indices = incorrect_indices[:n_worst]
+        error_pct = 100 * len(incorrect_indices) / n_samples if n_samples else 0.0
 
         # Generate report
         report_lines = [
             "# Error Analysis Report",
-            f"Total errors: {len(incorrect_indices)} / {len(predictions)} "
-            f"({100 * len(incorrect_indices) / len(predictions):.1f}%)",
+            f"Total errors: {len(incorrect_indices)} / {n_samples} ({error_pct:.1f}%)",
             f"Showing top {len(worst_indices)} most confidently wrong predictions",
             "",
             "---",
@@ -293,15 +354,14 @@ class Evaluator:
 
         n_errors_with_gradcam = 0
         for i, idx in enumerate(worst_indices):
+            question_text = questions[idx] if idx < len(questions) else ""
+            reference_text = references[idx] if idx < len(references) else ""
+            prediction_text = predictions[idx] if idx < len(predictions) else ""
             report_lines.append(f"## Error {i + 1}: Sample {idx}")
-            report_lines.append(f"- **Question**: {questions[idx]}")
-            report_lines.append(f"- **Ground Truth**: {references[idx]}")
-            report_lines.append(f"- **Prediction**: {predictions[idx]}")
-            report_lines.append(
-                f"- **Confidence**: {confidences[idx]:.4f}"
-                if isinstance(confidences[idx], float)
-                else f"- **Confidence**: {confidences[idx]}"
-            )
+            report_lines.append(f"- **Question**: {question_text}")
+            report_lines.append(f"- **Ground Truth**: {reference_text}")
+            report_lines.append(f"- **Prediction**: {prediction_text}")
+            report_lines.append(f"- **Confidence**: {_confidence_value(idx):.4f}")
 
             # Generate Grad-CAM if available and we have the dataset
             if self.gradcam and n_errors_with_gradcam < 10:
@@ -316,5 +376,5 @@ class Evaluator:
         with open(report_path, "w") as f:
             f.write("\n".join(report_lines))
 
-        print(f"✅ Error analysis saved to {report_path}")
+        print(f"Error analysis saved to {report_path}")
         return str(report_path)

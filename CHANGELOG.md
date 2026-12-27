@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- Checkpoint loads use `weights_only=True`; content-addressed vision-cache keys include a file digest, and inference API responses no longer return raw internal exceptions.
+
+### Fixed
+- Monte Carlo dropout now restores the model's prior mode and accepts optional answer IDs with supported 3D/4D logits. Temperature fitting is clamped to valid values, and uncertainty output keeps per-sample values alongside compatible scalar fields.
+
 ## [0.5.0] - 2026-10-13
 
 ### Added

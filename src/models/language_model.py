@@ -74,7 +74,14 @@ class MistralQLoRA(nn.Module):
         self.model.config.use_cache = not gradient_checkpointing
 
         if gradient_checkpointing:
-            self.model.gradient_checkpointing_enable()
+            try:
+                self.model.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": False}
+                )
+            except TypeError:
+                self.model.gradient_checkpointing_enable()
+            if hasattr(self.model, "enable_input_require_grads"):
+                self.model.enable_input_require_grads()
 
         # Apply LoRA
         self._apply_lora(lora_target_modules, lora_dropout)
@@ -82,7 +89,7 @@ class MistralQLoRA(nn.Module):
         # Store hidden size
         self.hidden_size = self.model.config.hidden_size  # 4096 for Mistral-7B
 
-        print(f"✅ Loaded {model_name} with QLoRA (r={lora_r}, alpha={lora_alpha})")
+        print(f"Loaded {model_name} with QLoRA (r={lora_r}, alpha={lora_alpha})")
 
     def _apply_lora(self, target_modules: list[str], dropout: float):
         """Apply LoRA adapters to specified modules.
@@ -172,6 +179,7 @@ class MistralQLoRA(nn.Module):
         temperature: float = 0.7,
         top_p: float = 0.9,
         repetition_penalty: float = 1.1,
+        do_sample: bool | None = None,
         **kwargs,
     ) -> torch.LongTensor:
         """Generate answer tokens from question tokens or fused embeddings.
@@ -189,24 +197,41 @@ class MistralQLoRA(nn.Module):
             temperature: Sampling temperature.
             top_p: Nucleus sampling threshold.
             repetition_penalty: Penalty for repeated tokens.
+            do_sample: Whether to sample. Defaults to sampling when
+                ``num_beams <= 1`` and deterministic beam search otherwise.
 
         Returns:
             Generated token IDs (B, gen_len).
         """
-        # Beam search and sampling are mutually exclusive in HF generate():
-        # combining num_beams>1 with do_sample=True raises a ValueError.
-        # Choose greedy/beam decoding when num_beams > 1, sampling otherwise.
-        use_sampling = num_beams <= 1
-        if not use_sampling and temperature != 1.0:
-            # temperature/top_p are ignored in beam mode; flag the mismatch
-            # rather than silently dropping the caller's intent.
+        if not isinstance(max_new_tokens, int) or max_new_tokens < 1:
+            raise ValueError("max_new_tokens must be a positive integer.")
+        if not isinstance(num_beams, int) or num_beams < 1:
+            raise ValueError("num_beams must be a positive integer.")
+
+        # Explicit do_sample takes precedence; otherwise preserve the
+        # historical heuristic (greedy/sampling for num_beams <= 1, beam
+        # search for num_beams > 1).
+        if do_sample is None:
+            use_sampling = num_beams <= 1
+        else:
+            use_sampling = bool(do_sample)
+
+        if use_sampling:
+            if not (temperature > 0.0):
+                raise ValueError("temperature must be > 0 when sampling.")
+            if not (0.0 < top_p <= 1.0):
+                raise ValueError("top_p must be in (0, 1] when sampling.")
+        elif temperature != 1.0 or top_p != 1.0:
+            # temperature/top_p are ignored in deterministic beam/greedy
+            # mode; flag the mismatch rather than silently dropping intent.
             import logging
 
             logging.getLogger(__name__).warning(
-                "num_beams=%d ignores temperature/top_p (beam search is "
-                "deterministic); pass num_beams=1 to sample.",
-                num_beams,
+                "Deterministic decoding (do_sample=False) ignores "
+                "temperature/top_p; pass do_sample=True to sample."
             )
+        if not (repetition_penalty > 0.0):
+            raise ValueError("repetition_penalty must be > 0.")
 
         with torch.no_grad():
             # Build initial inputs for generation.
@@ -238,12 +263,12 @@ class MistralQLoRA(nn.Module):
                 do_sample=use_sampling,
                 repetition_penalty=repetition_penalty,
                 pad_token_id=self.model.config.eos_token_id,
-                **kwargs,
             )
             if use_sampling:
                 generation_kwargs["temperature"] = temperature
                 generation_kwargs["top_p"] = top_p
-
+            # Explicit kwargs (e.g. max_length, num_return_sequences) override.
+            generation_kwargs.update(kwargs)
             outputs = self.model.generate(**generation_kwargs)
         return outputs
 

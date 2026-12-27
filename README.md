@@ -41,6 +41,7 @@
 - [Evaluation](#evaluation)
 - [Configuration Reference](#configuration-reference)
 - [Related Work](#related-work)
+- [Reliability and Security](#reliability-and-security)
 - [Citation](#citation)
 
 ---
@@ -647,11 +648,11 @@ evaluator.error_analysis(results, n_worst=50)
 "
 
 # Run tests
-pytest tests/ -v                        # All 49 tests
-pytest tests/test_data.py -v            # Data pipeline (23 tests)
-pytest tests/test_model.py -v           # Model architecture (7 tests)
-pytest tests/test_inference.py -v       # Inference and uncertainty (6 tests)
-pytest tests/test_training_pipeline.py  # End-to-end training (13 tests)
+pytest tests/ -v                        # Full suite (some optional checks may skip)
+pytest tests/test_data.py -v            # Data pipeline
+pytest tests/test_model.py -v           # Model architecture
+pytest tests/test_inference.py -v       # Inference and uncertainty
+pytest tests/test_training_pipeline.py  # End-to-end training
 ```
 
 ### Metrics Suite
@@ -705,6 +706,11 @@ training:
 - [Unified Time Series Foundation Model](https://github.com/royxforge/uniftsm) - The calibrated-confidence pattern (temperature scaling, uncertainty flagging) maps onto UniTSFM's forecast-interval construction for high-stakes domains like clinical time series.
 
 ---
+
+## Reliability and Security
+
+- MC-dropout restores the model's prior training state, supports optional answer IDs and both supported logits layouts, and validates temperature-scaling inputs.
+- Checkpoint loading is restricted, vision-cache entries are keyed by file content as well as path/shape, and inference errors no longer expose internal exception text.
 
 ## Citation
 

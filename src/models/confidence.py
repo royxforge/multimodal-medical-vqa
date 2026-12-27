@@ -101,16 +101,36 @@ class ConfidenceEstimator(nn.Module):
             temperature_scaler=self.temperature_scaler,
         )
 
-        # Convert to ConfidenceResult list for API consistency
-        confidence_results = [
-            ConfidenceResult(
-                confidence=uncertainty_dict["confidence"],
-                uncertainty_flag=uncertainty_dict["confidence"] < self.uncertainty_threshold,
-                predictive_entropy=uncertainty_dict["predictive_entropy"],
-                mutual_information=uncertainty_dict["mutual_information"],
-                mean_prediction=uncertainty_dict["mean_probs"],
+        # Convert to one ConfidenceResult per batch item.
+        confidences = uncertainty_dict.get("confidences")
+        entropies = uncertainty_dict.get("predictive_entropies")
+        mutual_infos = uncertainty_dict.get("mutual_informations")
+        mean_probs_all = uncertainty_dict.get("mean_probs_per_sample")
+
+        batch_size = int(images.shape[0]) if hasattr(images, "shape") else 1
+        if confidences is None:
+            confidences = [uncertainty_dict["confidence"]] * batch_size
+        if entropies is None:
+            entropies = [uncertainty_dict["predictive_entropy"]] * batch_size
+        if mutual_infos is None:
+            mutual_infos = [uncertainty_dict["mutual_information"]] * batch_size
+
+        confidence_results = []
+        for index in range(len(confidences)):
+            if mean_probs_all is not None and index < len(mean_probs_all):
+                mean_prediction = mean_probs_all[index]
+            else:
+                mean_prediction = uncertainty_dict["mean_probs"]
+            confidence_value = float(confidences[index])
+            confidence_results.append(
+                ConfidenceResult(
+                    confidence=confidence_value,
+                    uncertainty_flag=confidence_value < self.uncertainty_threshold,
+                    predictive_entropy=float(entropies[index]),
+                    mutual_information=float(mutual_infos[index]),
+                    mean_prediction=mean_prediction,
+                )
             )
-        ]
 
         # Generate final answer using the base model
         outputs = self.base_model.generate(

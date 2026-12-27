@@ -38,12 +38,23 @@ class MedVQAModel(nn.Module):
         fusion: CrossAttentionFusion,
         freeze_vision: bool = True,
         num_beams: int = 4,
+        do_sample: bool = False,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        repetition_penalty: float = 1.0,
+        max_new_tokens: int = 64,
     ):
         super().__init__()
         self.vision_encoder = vision_encoder
         self.language_model = language_model
         self.fusion = fusion
         self.num_beams = num_beams
+        self.do_sample = do_sample
+        self.temperature = temperature
+        self.top_p = top_p
+        self.repetition_penalty = repetition_penalty
+        self.max_new_tokens = max_new_tokens
+        self.is_gradient_checkpointing = False
 
         # Freeze vision encoder if specified
         if freeze_vision:
@@ -51,11 +62,15 @@ class MedVQAModel(nn.Module):
                 param.requires_grad = False
 
         # Binary classification head for yes/no questions
-        # Takes the fused CLS embedding and produces 2 logits (no, yes)
+        # Takes the fused visual+question CLS embedding and produces 2 logits (no, yes)
         self.yesno_head = nn.Sequential(
             nn.LayerNorm(self.vision_encoder.projection_dim),
             nn.Linear(self.vision_encoder.projection_dim, 2),
         )
+
+    def get_input_embeddings(self):
+        """Expose the input embedding layer (used by HF Trainer helpers)."""
+        return self.language_model.get_input_embeddings()
 
     def get_trainable_params(self) -> dict[str, int]:
         """Get parameter efficiency statistics across all components.
@@ -68,18 +83,29 @@ class MedVQAModel(nn.Module):
         )
         lm_stats = self.language_model.get_trainable_params()
         fusion_trainable = sum(p.numel() for p in self.fusion.parameters() if p.requires_grad)
+        yesno_trainable = sum(
+            p.numel() for p in self.yesno_head.parameters() if p.requires_grad
+        )
+        yesno_total = sum(p.numel() for p in self.yesno_head.parameters())
 
-        total_trainable = vision_trainable + lm_stats["trainable_params"] + fusion_trainable
+        total_trainable = (
+            vision_trainable
+            + lm_stats["trainable_params"]
+            + fusion_trainable
+            + yesno_trainable
+        )
         total_all = (
             sum(p.numel() for p in self.vision_encoder.parameters())
             + lm_stats["total_params"]
             + sum(p.numel() for p in self.fusion.parameters())
+            + yesno_total
         )
 
         return {
             "vision_trainable": vision_trainable,
             "lm_trainable": lm_stats["trainable_params"],
             "fusion_trainable": fusion_trainable,
+            "yesno_head_trainable": yesno_trainable,
             "total_trainable": total_trainable,
             "total_params": total_all,
             "trainable_pct": 100.0 * total_trainable / total_all if total_all > 0 else 0,
@@ -102,6 +128,9 @@ class MedVQAModel(nn.Module):
         print(
             f"  Mistral-7B (QLoRA)   │ {stats['lm_trainable'] / 1e6:>8.2f}M │ {stats['total_params'] / 1e6:.2f}M"
         )
+        print(
+            f"  Yes/No Head          │ {stats['yesno_head_trainable'] / 1e6:>8.2f}M │ {stats['total_params'] / 1e6:.2f}M"
+        )
         print("  ─────────────────────┼──────────────┼──────────")
         print(
             f"  Total trainable: {stats['total_trainable'] / 1e6:.2f}M / {stats['total_params'] / 1e6:.2f}M "
@@ -112,7 +141,7 @@ class MedVQAModel(nn.Module):
         assert stats["total_trainable"] < 50e6, (
             f"Trainable params ({stats['total_trainable'] / 1e6:.2f}M) " f"exceeds 50M limit!"
         )
-        print("✅ Trainable parameters under 50M threshold")
+        print("[OK] Trainable parameters under 50M threshold")
 
     def forward(
         self,
@@ -194,9 +223,17 @@ class MedVQAModel(nn.Module):
             inputs_embeds=fused_with_cls, attention_mask=expanded_mask, labels=expanded_labels
         )
 
-        # 6. Binary classification head for yes/no questions
-        # The yes/no head uses the fused CLS embedding (visual + attended text)
-        yesno_logits = self.yesno_head(visual_cls)  # (B, 2)
+        # 6. Binary classification head for yes/no questions.
+        # Combine the visual CLS embedding with a masked mean of the fused
+        # (question + visual cross-attended) token embeddings so different
+        # questions produce different yes/no logits for the same image.
+        mask = attention_mask.to(device=fused_embeddings.device, dtype=fused_embeddings.dtype)
+        mask_expanded = mask.unsqueeze(-1)
+        denom = mask_expanded.sum(dim=1).clamp(min=1.0)
+        question_summary = (fused_embeddings * mask_expanded).sum(dim=1) / denom
+        head_dtype = self.yesno_head[0].weight.dtype
+        fused_cls = visual_cls.to(dtype=head_dtype) + question_summary.to(dtype=head_dtype)
+        yesno_logits = self.yesno_head(fused_cls)  # (B, 2)
 
         result = {
             "logits": lm_outputs["logits"],
@@ -218,10 +255,12 @@ class MedVQAModel(nn.Module):
         images: torch.Tensor,
         input_ids: torch.LongTensor,
         attention_mask: torch.FloatTensor,
-        max_new_tokens: int = 64,
+        max_new_tokens: int | None = None,
         num_beams: int | None = None,
-        temperature: float = 0.7,
-        top_p: float = 0.9,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float | None = None,
+        do_sample: bool | None = None,
         vision_outputs: dict[str, torch.Tensor] | None = None,
         **kwargs,
     ) -> torch.LongTensor:
@@ -246,6 +285,16 @@ class MedVQAModel(nn.Module):
         """
         if num_beams is None:
             num_beams = self.num_beams
+        if max_new_tokens is None:
+            max_new_tokens = self.max_new_tokens
+        if do_sample is None:
+            do_sample = self.do_sample
+        if temperature is None:
+            temperature = self.temperature
+        if top_p is None:
+            top_p = self.top_p
+        if repetition_penalty is None:
+            repetition_penalty = self.repetition_penalty
 
         # 1. Encode image (or reuse cached vision outputs)
         if vision_outputs is None:
@@ -281,17 +330,70 @@ class MedVQAModel(nn.Module):
 
         # 5. Generate tokens using the LLM with custom fused embeddings
         # We pass inputs_embeds so the model uses visual+text fused representations
-        return self.language_model.generate(
+        generation_kwargs = dict(
             inputs_embeds=fused_with_cls,
             attention_mask=expanded_mask,
             max_new_tokens=max_new_tokens,
             num_beams=num_beams,
-            temperature=temperature,
-            top_p=top_p,
-            **kwargs,
+            repetition_penalty=repetition_penalty,
+            do_sample=bool(do_sample),
         )
+        if do_sample:
+            generation_kwargs["temperature"] = temperature
+            generation_kwargs["top_p"] = top_p
+        generation_kwargs.update(kwargs)
+        return self.language_model.generate(**generation_kwargs)
+
+    def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+        """Enable gradient checkpointing on the wrapped language model.
+
+        HuggingFace ``Trainer`` calls this method when
+        ``TrainingArguments.gradient_checkpointing`` is True, so a custom
+        ``nn.Module`` must expose it. Uses non-reentrant checkpointing by
+        default and makes input embeddings require gradients so checkpoints
+        remain connected to the trainable fusion/vision parameters.
+        """
+        if self.is_gradient_checkpointing:
+            return
+        lm = getattr(self.language_model, "model", self.language_model)
+        already_enabled = bool(getattr(lm, "is_gradient_checkpointing", False))
+        if hasattr(lm, "gradient_checkpointing_enable") and not already_enabled:
+            checkpoint_kwargs = gradient_checkpointing_kwargs
+            if checkpoint_kwargs is None:
+                checkpoint_kwargs = {"use_reentrant": False}
+            try:
+                lm.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs=checkpoint_kwargs
+                )
+            except TypeError:
+                lm.gradient_checkpointing_enable()
+
+        # Re-entrant checkpointing drops gradients unless at least one input
+        # requires grad; the text embeddings come from frozen base weights.
+        if hasattr(lm, "enable_input_require_grads"):
+            try:
+                lm.enable_input_require_grads()
+            except (AttributeError, RuntimeError, ValueError):
+                pass
+
+        # KV cache is incompatible with gradient checkpointing.
+        config = getattr(lm, "config", None)
+        if config is not None and hasattr(config, "use_cache"):
+            config.use_cache = False
+
+        self.is_gradient_checkpointing = True
+        print("Gradient checkpointing enabled")
+
+    def gradient_checkpointing_disable(self):
+        """Disable gradient checkpointing on the wrapped language model."""
+        lm = getattr(self.language_model, "model", self.language_model)
+        if hasattr(lm, "gradient_checkpointing_disable"):
+            try:
+                lm.gradient_checkpointing_disable()
+            except (AttributeError, TypeError):
+                pass
+        self.is_gradient_checkpointing = False
 
     def enable_gradient_checkpointing(self):
-        """Enable gradient checkpointing for memory efficiency."""
-        self.language_model.model.gradient_checkpointing_enable()
-        print("✅ Gradient checkpointing enabled")
+        """Backward-compatible alias for ``gradient_checkpointing_enable``."""
+        self.gradient_checkpointing_enable()

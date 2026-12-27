@@ -197,6 +197,11 @@ def setup_model(config, logger):
         fusion=fusion,
         freeze_vision=config.model.freeze_vision_encoder,
         num_beams=config.model.num_beams,
+        do_sample=config.model.do_sample,
+        temperature=config.model.temperature,
+        top_p=config.model.top_p,
+        repetition_penalty=config.model.repetition_penalty,
+        max_new_tokens=config.inference.max_new_tokens,
     )
 
     if config.training.gradient_checkpointing:
@@ -231,7 +236,11 @@ def setup_training(config, medvqa_model, train_dataset, val_dataset, text_prepro
         contrastive_weight=config.training.contrastive_loss_weight,
     )
 
-    # Training arguments
+    # Training arguments (transformers >= 4.41 uses eval_strategy; the old
+    # evaluation_strategy kwarg is removed in newer releases).
+    load_best_model = (
+        config.training.eval_strategy != "no" and config.training.save_strategy != "no"
+    )
     training_args = TrainingArguments(
         output_dir=config.training.output_dir,
         overwrite_output_dir=True,
@@ -245,13 +254,13 @@ def setup_training(config, medvqa_model, train_dataset, val_dataset, text_prepro
         warmup_ratio=config.training.warmup_ratio,
         lr_scheduler_type=config.training.lr_scheduler_type,
         logging_steps=config.training.logging_steps,
-        evaluation_strategy=config.training.eval_strategy,
+        eval_strategy=config.training.eval_strategy,
         eval_steps=config.training.eval_steps,
         save_strategy=config.training.save_strategy,
         save_steps=config.training.save_steps,
         save_total_limit=config.training.save_total_limit,
-        load_best_model_at_end=True,
-        metric_for_best_model="eval_loss",
+        load_best_model_at_end=load_best_model,
+        metric_for_best_model="eval_loss" if load_best_model else None,
         greater_is_better=False,
         fp16=config.training.fp16,
         bf16=config.training.bf16,
@@ -280,7 +289,7 @@ def setup_training(config, medvqa_model, train_dataset, val_dataset, text_prepro
         loss_fn=loss_fn,
         train_dataset=train_dataset,
         eval_dataset=val_dataset,
-        tokenizer=text_preprocessor,
+        processing_class=text_preprocessor,
         data_collator=collate_fn,
         callbacks=callbacks,
     )

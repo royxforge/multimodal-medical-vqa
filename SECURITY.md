@@ -30,6 +30,10 @@ Please include the following information in your report:
 
 This information will help us triage your report more quickly.
 
+## Implementation security notes
+
+- Checkpoint loading is restricted with `weights_only=True`, cache entries are content-addressed, and API errors are sanitized. These controls do not establish checkpoint provenance; use trusted model artifacts and protect patient data at rest and in transit.
+
 ## Preferred Languages
 
 We prefer all communications to be in English.
