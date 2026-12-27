@@ -21,7 +21,6 @@ pytest.importorskip("torch", reason="MedVQA regression tests require torch")
 
 import torch
 
-from src.evaluation import metrics as metrics_mod
 from src.evaluation.metrics import (
     compute_all_metrics,
     compute_bertscore,
@@ -39,7 +38,6 @@ from src.inference.checkpoint import (
 )
 from src.inference.pipeline import MedVQAPipeline
 from src.inference.uncertainty import MonteCarloDropout, TemperatureScaler
-
 
 # ── Metrics ─────────────────────────────────────────────────────────────────
 
@@ -823,7 +821,8 @@ def test_heatmap_route_serves_only_safe_files(api_client, tmp_path, monkeypatch)
     from fastapi import HTTPException
 
     client, api_main = api_client
-    root = tmp_path.resolve()
+    root = (tmp_path / "heatmaps").resolve()
+    root.mkdir()
     monkeypatch.setattr(api_main, "_HEATMAP_ROOT", root)
     (root / "heatmap_scan_abc.png").write_bytes(b"png-data")
     (tmp_path / "secret.png").write_bytes(b"secret")

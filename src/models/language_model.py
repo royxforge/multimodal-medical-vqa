@@ -211,10 +211,7 @@ class MistralQLoRA(nn.Module):
         # Explicit do_sample takes precedence; otherwise preserve the
         # historical heuristic (greedy/sampling for num_beams <= 1, beam
         # search for num_beams > 1).
-        if do_sample is None:
-            use_sampling = num_beams <= 1
-        else:
-            use_sampling = bool(do_sample)
+        use_sampling = num_beams <= 1 if do_sample is None else bool(do_sample)
 
         if use_sampling:
             if not (temperature > 0.0):

@@ -9,6 +9,8 @@ All trainable parameters should be under 50M (LoRA adapters only).
 """
 
 
+import contextlib
+
 import torch
 import torch.nn as nn
 
@@ -371,10 +373,8 @@ class MedVQAModel(nn.Module):
         # Re-entrant checkpointing drops gradients unless at least one input
         # requires grad; the text embeddings come from frozen base weights.
         if hasattr(lm, "enable_input_require_grads"):
-            try:
+            with contextlib.suppress(AttributeError, RuntimeError, ValueError):
                 lm.enable_input_require_grads()
-            except (AttributeError, RuntimeError, ValueError):
-                pass
 
         # KV cache is incompatible with gradient checkpointing.
         config = getattr(lm, "config", None)
@@ -388,10 +388,8 @@ class MedVQAModel(nn.Module):
         """Disable gradient checkpointing on the wrapped language model."""
         lm = getattr(self.language_model, "model", self.language_model)
         if hasattr(lm, "gradient_checkpointing_disable"):
-            try:
+            with contextlib.suppress(AttributeError, TypeError):
                 lm.gradient_checkpointing_disable()
-            except (AttributeError, TypeError):
-                pass
         self.is_gradient_checkpointing = False
 
     def enable_gradient_checkpointing(self):

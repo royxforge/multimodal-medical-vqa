@@ -76,10 +76,14 @@ def load_pipeline():
     _mode = mode
 
     requested_device = getattr(config.inference, "device", "cuda") or "cpu"
-    if requested_device.startswith("cuda") and not torch.cuda.is_available():
-        device = "cpu"
-    elif requested_device == "mps" and not (
-        getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()
+    if (
+        requested_device.startswith("cuda") and not torch.cuda.is_available()
+    ) or (
+        requested_device == "mps"
+        and not (
+            getattr(torch.backends, "mps", None)
+            and torch.backends.mps.is_available()
+        )
     ):
         device = "cpu"
     else:
